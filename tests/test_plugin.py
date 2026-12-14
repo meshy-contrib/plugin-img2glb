@@ -271,6 +271,7 @@ class MeshyTests(PluginCase):
             (with_binary[:-12], None, "complete GLB v2"),
             (malformed_chunk, None, "invalid chunk length"),
             (self.glb_bytes(b"{not-json"), None, "invalid JSON"),
+            (self.glb_bytes(b'{"extras":{"invalid":NaN}}'), None, "invalid JSON"),
             (self.glb_bytes(b'{"buffers":[{"byteLength":4}]}'), None, "missing its declared binary data"),
         ):
             with self.subTest(diagnostic=diagnostic):
@@ -285,12 +286,13 @@ class MeshyTests(PluginCase):
                 self.assertEqual(state.read_bytes(), state_before)
 
     def test_meshy_timed_out_job_is_resumed_without_another_create(self):
-        result, stderr, before, _ = self.run_meshy([
+        result, stderr, before, initial_wait = self.run_meshy([
             self.task_response({"id": "mesh-task", "status": "PENDING"}, "2"),
             self.task_response({"status": "IN_PROGRESS"}),
         ], extra=("--meshy-model", "meshy-7.5"), clock=[0, 601, 3596])
         self.assertEqual(result, 1)
         self.assertIn("timed out", stderr)
+        self.assertEqual([call.args[0] for call in initial_wait.call_args_list], [2, 4])
         saved = json.loads(self.task_record().read_text())
         self.assertEqual(saved["taskId"], "mesh-task")
 
@@ -300,13 +302,14 @@ class MeshyTests(PluginCase):
         result, stderr, after, wait = self.run_meshy([
             HTTPError("https://api.meshy.ai", 429, "limited", {"Retry-After": "9"}, None),
             HTTPError("https://api.meshy.ai", 502, "gateway", {}, None),
+            HTTPError("https://api.meshy.ai", 408, "timeout", {}, None),
             RemoteDisconnected(),
             self.finished_task(), self.download_response(self.glb_bytes(b"{}")),
         ], consent=False, extra=("--resume-meshy",))
         self.assertEqual(result, 0, stderr)
-        self.assertEqual([call.args[0] for call in wait.call_args_list], [9, 4, 8])
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [9, 4, 8, 16])
         requests = [call.args[0] for call in before.call_args_list + after.call_args_list]
-        self.assertEqual([r.get_method() for r in requests], ["POST", *["GET"] * 6])
+        self.assertEqual([r.get_method() for r in requests], ["POST", *["GET"] * 7])
         self.assertTrue(all(r.full_url.endswith("/tasks/mesh-task") for r in requests[1:-1]))
         state = json.loads((self.workspace / ".img2" / "state.json").read_text())
         self.assertEqual(state["plugins"]["img2glb"]["lastGenerate"]["model"], "meshy-7.5")

@@ -204,14 +204,20 @@ def poll_meshy(task_id, key, user_agent, delay):
     deadline = time.monotonic() + MESHY_POLL_TIMEOUT
     path = "/tasks/" + quote(task_id, safe="")
     backoff = 2
-    while time.monotonic() + delay < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if delay > remaining:
+            time.sleep(remaining)
+            break
         if delay:
             time.sleep(delay)
         retry_after = 0
         try:
             task, delay = meshy_request(path, key, user_agent)
         except HTTPError as err:
-            if err.code != 429 and not 500 <= err.code < 600:
+            if err.code not in (408, 429) and not 500 <= err.code < 600:
                 raise
             if err.headers:
                 retry_after = retry_seconds(err.headers.get("Retry-After", ""), 0)
@@ -356,6 +362,10 @@ def valid_task_id(task_id, key):
     return isinstance(task_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", task_id) and key not in task_id
 
 
+def reject_json_constant(value):
+    raise ValueError("invalid JSON constant: " + value)
+
+
 def inspect_meshy_glb(path):
     size = path.stat().st_size
     with path.open("rb") as stream:
@@ -375,7 +385,7 @@ def inspect_meshy_glb(path):
                 if kind != 0x4E4F534A:
                     raise MeshyError("Meshy GLB does not start with a JSON chunk")
                 try:
-                    gltf = json.loads(stream.read(length).decode("utf-8"))
+                    gltf = json.loads(stream.read(length).decode("utf-8"), parse_constant=reject_json_constant)
                 except (ValueError, RecursionError):
                     raise MeshyError("Meshy GLB contains invalid JSON") from None
                 if not isinstance(gltf, dict):

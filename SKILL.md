@@ -61,7 +61,8 @@ command with `--resume-meshy` instead of `--accept-meshy-upload`, using the same
 image and workspace. It polls the saved task for up to an hour and downloads the
 result without uploading the image or starting a new task. If the submit was
 interrupted before an ID was recorded, check your Meshy tasks before removing
-the `<stem>.meshy-task.json` record and starting a new paid generation.
+the `<stem>.<image-sha256>.meshy-task.json` record for that image and starting
+a new paid generation.
 
 Gate (offline, verifies the emitted artifact):
 
@@ -79,8 +80,9 @@ All artifacts land under the user's workspace, never in a checkout:
 - `<workspace>/.img2/artifacts/img2glb/<stem>.glb` — the mesh (Three.js loads it via GLTFLoader)
 - `<workspace>/.img2/artifacts/img2glb/<stem>.report.json` — stdlib GLB inspection
   (mesh/material counts, `extensionsRequired`, Draco/meshopt compression flag)
-- `<workspace>/.img2/artifacts/img2glb/<stem>.meshy-task.json` — Meshy submission
-  record for resuming until the result is published or the remote task fails
+- `<workspace>/.img2/artifacts/img2glb/<stem>.<image-sha256>.meshy-task.json` —
+  Meshy submission record for resuming until the result is published or the
+  remote task fails. Matching legacy stem-only records are migrated on use.
 
 State is recorded under the plugin's own subtree in `<workspace>/.img2/state.json`
 (`lastProbe`, `lastGenerate`).
