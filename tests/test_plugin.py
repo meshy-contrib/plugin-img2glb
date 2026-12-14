@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import os
@@ -124,7 +125,11 @@ class ProbeTests(PluginCase):
 
 
 class MeshyTests(PluginCase):
-    def run_meshy(self, responses=(), *, key="mock-key", consent=True, extra=(), clock=None):
+    def task_record(self, image=None):
+        digest = hashlib.sha256((image or self.image).read_bytes()).hexdigest()
+        return self.glb_artifact().with_suffix(f".{digest}.meshy-task.json")
+
+    def run_meshy(self, responses=(), *, key="mock-key", consent=True, extra=(), clock=None, image=None):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (patch.dict(os.environ, {"IMG2_HOME": str(self.home), "MESHY_API_KEY": key}),
@@ -134,7 +139,7 @@ class MeshyTests(PluginCase):
               patch("time.monotonic", wraps=time.monotonic, side_effect=clock),
               redirect_stderr(stderr), redirect_stdout(stdout)):
             tool = runpy.run_path(str(TOOL))
-            args = ["--image", str(self.image), "--workspace", str(self.workspace)]
+            args = ["--image", str(image or self.image), "--workspace", str(self.workspace)]
             self.assertEqual(tool["parse_args"](args).provider, "trellis")
             if consent:
                 args.append("--accept-meshy-upload")
@@ -195,7 +200,7 @@ class MeshyTests(PluginCase):
         generation = state["plugins"]["img2glb"]["lastGenerate"]
         self.assertEqual(generation["provider"], "meshy")
         self.assertEqual(generation["taskId"], "mesh-task")
-        self.assertFalse(self.glb_artifact().with_suffix(".meshy-task.json").exists())
+        self.assertFalse(self.task_record().exists())
 
     def test_meshy_failed_task_does_not_download(self):
         result, stderr, http, _ = self.run_meshy([
@@ -269,7 +274,7 @@ class MeshyTests(PluginCase):
             (self.glb_bytes(b'{"buffers":[{"byteLength":4}]}'), None, "missing its declared binary data"),
         ):
             with self.subTest(diagnostic=diagnostic):
-                first = not glb.with_suffix(".meshy-task.json").exists()
+                first = not self.task_record().exists()
                 result, stderr, _, _ = self.run_meshy([
                     self.finished_task(), self.download_response(body, length),
                 ], consent=first, extra=() if first else ("--resume-meshy",))
@@ -286,8 +291,11 @@ class MeshyTests(PluginCase):
         ], extra=("--meshy-model", "meshy-7.5"), clock=[0, 601, 3596])
         self.assertEqual(result, 1)
         self.assertIn("timed out", stderr)
-        saved = json.loads(self.glb_artifact().with_suffix(".meshy-task.json").read_text())
+        saved = json.loads(self.task_record().read_text())
         self.assertEqual(saved["taskId"], "mesh-task")
+
+        legacy = self.glb_artifact().with_suffix(".meshy-task.json")
+        self.task_record().replace(legacy)
 
         result, stderr, after, wait = self.run_meshy([
             HTTPError("https://api.meshy.ai", 429, "limited", {"Retry-After": "9"}, None),
@@ -302,6 +310,32 @@ class MeshyTests(PluginCase):
         self.assertTrue(all(r.full_url.endswith("/tasks/mesh-task") for r in requests[1:-1]))
         state = json.loads((self.workspace / ".img2" / "state.json").read_text())
         self.assertEqual(state["plugins"]["img2glb"]["lastGenerate"]["model"], "meshy-7.5")
+        self.assertFalse(legacy.exists())
+
+    def test_meshy_serializes_same_stem_and_preserves_records_for_distinct_images(self):
+        other = self.workspace / "other" / self.image.name
+        other.parent.mkdir()
+        other.write_bytes(self.image.read_bytes() + b"different")
+        glb = self.glb_bytes(b"{}")
+
+        def upload(request, **kwargs):
+            self.assertEqual(request.get_method(), "POST")
+            result, stderr, http, _ = self.run_meshy(image=other)
+            self.assertEqual(result, 1)
+            self.assertIn("another Meshy run", stderr)
+            http.assert_not_called()
+            return self.finished_task()
+
+        responses = iter([upload, lambda *args, **kwargs: self.download_response(glb, len(glb) + 4)])
+        result, stderr, _, _ = self.run_meshy(lambda *a, **kw: next(responses)(*a, **kw))
+        self.assertEqual(result, 1)
+        self.assertIn("Content-Length", stderr)
+        self.assertTrue(self.task_record().is_file())
+
+        result, stderr, _, _ = self.run_meshy([self.finished_task(), self.download_response(glb)], image=other)
+        self.assertEqual(result, 0, stderr)
+        self.assertTrue(self.task_record().is_file())
+        self.assertFalse(self.task_record(other).exists())
 
     def test_meshy_resume_without_record_does_not_create(self):
         result, stderr, http, _ = self.run_meshy(consent=False, extra=("--resume-meshy",))

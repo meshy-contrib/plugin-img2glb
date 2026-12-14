@@ -10,6 +10,7 @@ require_core_api(1)
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import re
@@ -17,6 +18,7 @@ import shutil
 import struct
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -232,7 +234,38 @@ def save_meshy_task(path, task):
         saved.replace(path)
 
 
-def generate_meshy(args, glb_path, task_path):
+@contextmanager
+def meshy_artifact_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise MeshyError("another Meshy run is using this output stem") from None
+        except OSError as err:
+            if os.name != "nt" or err.errno != errno.EACCES:
+                raise
+            raise MeshyError("another Meshy run is using this output stem") from None
+        yield
+
+
+def meshy_task_path(glb_path, image_hash):
+    task_path = glb_path.with_suffix(f".{image_hash}.meshy-task.json")
+    legacy = glb_path.with_suffix(".meshy-task.json")
+    if not task_path.exists() and legacy.is_file():
+        saved = json.loads(legacy.read_text(encoding="utf-8"))
+        if isinstance(saved, dict) and saved.get("imageSha256") == image_hash:
+            legacy.replace(task_path)
+    return task_path
+
+
+def generate_meshy(args, glb_path):
     key = os.environ.get("MESHY_API_KEY")
     if not key:
         raise MeshyError("set MESHY_API_KEY to use the Meshy provider")
@@ -246,6 +279,7 @@ def generate_meshy(args, glb_path, task_path):
     if not image or len(image) > 20_000_000:
         raise MeshyError("Meshy needs a JPG, PNG, or WebP image of at most 20 MB")
     image_hash = hashlib.sha256(image).hexdigest()
+    task_path = meshy_task_path(glb_path, image_hash)
     manifest = Path(__file__).resolve().parents[1] / "plugin.json"
     version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
     user_agent = "img2threejs/%s" % version
@@ -315,7 +349,7 @@ def generate_meshy(args, glb_path, task_path):
             raise MeshyError("Meshy GLB download does not match Content-Length")
         info = inspect_meshy_glb(download)
         download.replace(glb_path)
-    return info, {"provider": "meshy", "model": saved["model"], "taskId": task_id}
+    return info, {"provider": "meshy", "model": saved["model"], "taskId": task_id}, task_path
 
 
 def valid_task_id(task_id, key):
@@ -404,9 +438,11 @@ def run_live(args, workspace):
     out_dir = artifacts_dir(workspace)
     glb_path = out_dir / (stem + ".glb")
     if args.provider == "meshy":
-        task_path = out_dir / (stem + ".meshy-task.json")
         try:
-            info, generation = generate_meshy(args, glb_path, task_path)
+            with meshy_artifact_lock(glb_path.with_suffix(".meshy.lock")):
+                info, generation, task_path = generate_meshy(args, glb_path)
+                publish_result(args, workspace, stem, emitted, glb_path, info, generation)
+                task_path.unlink()
         except HTTPError as err:
             print("img2glb: Meshy request failed (HTTP %s)" % err.code, file=sys.stderr)
             return 1
@@ -416,10 +452,13 @@ def run_live(args, workspace):
         except (HTTPException, OSError, ValueError, RecursionError):
             print("img2glb: could not complete the Meshy request or read its response", file=sys.stderr)
             return 1
-    else:
-        generate(args, glb_path)
-        generation = {"space": args.space, "seed": args.seed}
-        info = inspect_glb(glb_path)
+        return 0
+    generate(args, glb_path)
+    generation = {"space": args.space, "seed": args.seed}
+    return publish_result(args, workspace, stem, emitted, glb_path, inspect_glb(glb_path), generation)
+
+
+def publish_result(args, workspace, stem, emitted, glb_path, info, generation):
     resolved = str(Path(args.image).resolve())
     report = {
         "plugin": PLUGIN,
@@ -427,7 +466,7 @@ def run_live(args, workspace):
         "glb": str(glb_path),
         **info,
     }
-    (out_dir / (stem + ".report.json")).write_text(
+    glb_path.with_suffix(".report.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     record(workspace, "lastGenerate", {
@@ -437,8 +476,6 @@ def run_live(args, workspace):
         **generation,
         "at": now_utc(),
     })
-    if args.provider == "meshy":
-        task_path.unlink(missing_ok=True)
     print(json.dumps(report, indent=2))
     if info["compressed"]:
         print("WARNING: GLB declares compression in extensionsRequired; Three.js needs DRACOLoader "
